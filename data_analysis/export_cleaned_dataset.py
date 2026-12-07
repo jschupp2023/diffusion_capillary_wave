@@ -391,6 +391,7 @@ def export_cleaned_dataset(
     max_frames: int | None = None,
     overwrite: bool = False,
     stage_input_to_scratch: bool = False,
+    skip_export_if_unchanged: bool = False,
 ) -> Path:
     raw_input = raw_input.expanduser().resolve()
     output_file = output_file.expanduser().resolve()
@@ -642,7 +643,89 @@ def export_cleaned_dataset(
             print(f"Stage 2 finished in {t_stage2_elapsed:.2f} s.", flush=True)
         else:
             offsets = np.zeros(total_frames, dtype=np.int64)
-            temporal_flags = np.zeros(total_frames, dtype=bool)
+
+        temporal_corrections_count = int(
+            temporal_res.n_corrections if temporal_res is not None else 0
+        )
+        changes_applied = (total_modified > 0) or (temporal_corrections_count > 0)
+        summary_path = output_file.with_suffix(".cleaning_summary.json")
+
+        def _write_sidecar_summary(export_skipped: bool) -> None:
+            qc_index = {name: i for i, name in enumerate(SPATIAL_QC_FIELDS)}
+            modified = spatial_qc[:, qc_index["modified_fraction"]]
+            raw_grad = spatial_qc[:, qc_index["raw_max_gradient_um"]]
+            rest_grad = spatial_qc[:, qc_index["restored_max_gradient_um"]]
+            payload: dict[str, Any] = {
+                "source_file": str(raw_input),
+                "output_file": str(output_file),
+                "n_frames": int(total_frames),
+                "sampling_hz": float(fs),
+                "method": method,
+                "q_um": float(q),
+                "tau_um": float(tau),
+                "temporal_align": bool(temporal_align),
+                "highpass_filter_applied": bool(apply_highpass_50hz),
+                "changes_applied": bool(changes_applied),
+                "export_skipped_unchanged": bool(export_skipped),
+                "spatial_modified_frame_count": int(total_modified),
+                "spatial_max_modified_frame_fraction": float(np.max(modified)) if modified.size else 0.0,
+                "spatial_modified_fraction_quantiles": {
+                    str(prob): float(np.quantile(modified, prob))
+                    for prob in (0.0, 0.5, 0.9, 0.99, 1.0)
+                },
+                "spatial_raw_max_gradient_um": float(np.max(raw_grad)) if raw_grad.size else 0.0,
+                "spatial_restored_max_gradient_um": float(np.max(rest_grad)) if rest_grad.size else 0.0,
+                "temporal_corrections_count": temporal_corrections_count,
+                "temporal_large_corrections_count": int(
+                    temporal_res.n_large_corrections if temporal_res is not None else 0
+                ),
+                "temporal_small_corrections_count": int(
+                    temporal_res.n_small_corrections if temporal_res is not None else 0
+                ),
+                "temporal_flagged_count": int(
+                    temporal_res.n_flagged_corrections if temporal_res is not None else 0
+                ),
+                "temporal_max_abs_accumulated_offset_cycles": (
+                    int(np.max(np.abs(offsets))) if offsets.size else 0
+                ),
+                "temporal_max_residual_increment_um": float(
+                    temporal_res.max_residual_increment_um if temporal_res is not None else 0.0
+                ),
+            }
+            if method == "hybrid":
+                review_bits = spatial_qc[:, qc_index["review_flag_bits"]].astype(np.uint8)
+                review_positions = np.flatnonzero(review_bits != 0)
+                payload.update(
+                    {
+                        "hybrid_parameters": HYBRID_PARAMETERS,
+                        "review_counts": {
+                            "any": int(review_positions.size),
+                            "boundary_growth": int(np.count_nonzero(review_bits & 1)),
+                            "unresolved_boundary": int(np.count_nonzero(review_bits & 2)),
+                            "gate_skipped_severe_gradient": int(
+                                np.count_nonzero(review_bits & 4)
+                            ),
+                            "mask_above_70pct": int(np.count_nonzero(review_bits & 8)),
+                            "gate_passed_empty_mask": int(
+                                np.count_nonzero(review_bits & 16)
+                            ),
+                        },
+                        "review_frame_positions": review_positions.astype(int).tolist(),
+                        "review_frame_ids": frames_arr[review_positions].astype(int).tolist(),
+                    }
+                )
+            summary_path.write_text(json.dumps(payload, indent=2) + "\n")
+
+        if skip_export_if_unchanged and not changes_applied:
+            _write_sidecar_summary(export_skipped=True)
+            total_elapsed = time.perf_counter() - started
+            print(
+                f"\nSkipped Stage 3 high-pass & HDF5 export (0 spatial & 0 temporal changes) "
+                f"in {total_elapsed:.1f} s ({total_frames / total_elapsed:.1f} fps).",
+                flush=True,
+            )
+            print(f"Cleaning summary: {summary_path}", flush=True)
+            return output_file
 
         # -------------------------------------------------------------
         # Stage 3: Full-Field 50 Hz High-Pass Filter (Row Chunks)
@@ -802,50 +885,7 @@ def export_cleaned_dataset(
         # 5. Atomically replace temp file with destination
         temp_output_file.replace(output_file)
         if method == "hybrid":
-            qc_index = {name: i for i, name in enumerate(SPATIAL_QC_FIELDS)}
-            review_bits = spatial_qc[:, qc_index["review_flag_bits"]].astype(np.uint8)
-            modified = spatial_qc[:, qc_index["modified_fraction"]]
-            review_positions = np.flatnonzero(review_bits != 0)
-            summary_path = output_file.with_suffix(".cleaning_summary.json")
-            summary_path.write_text(
-                json.dumps(
-                    {
-                        "source_file": str(raw_input),
-                        "output_file": str(output_file),
-                        "n_frames": int(total_frames),
-                        "q_um": float(q),
-                        "tau_um": float(tau),
-                        "hybrid_parameters": HYBRID_PARAMETERS,
-                        "spatial_modified_frame_count": int(
-                            np.count_nonzero(modified > 0)
-                        ),
-                        "spatial_modified_fraction_quantiles": {
-                            str(prob): float(np.quantile(modified, prob))
-                            for prob in (0.0, 0.5, 0.9, 0.99, 1.0)
-                        },
-                        "review_counts": {
-                            "any": int(review_positions.size),
-                            "boundary_growth": int(np.count_nonzero(review_bits & 1)),
-                            "unresolved_boundary": int(np.count_nonzero(review_bits & 2)),
-                            "gate_skipped_severe_gradient": int(
-                                np.count_nonzero(review_bits & 4)
-                            ),
-                            "mask_above_70pct": int(np.count_nonzero(review_bits & 8)),
-                            "gate_passed_empty_mask": int(
-                                np.count_nonzero(review_bits & 16)
-                            ),
-                        },
-                        "review_frame_positions": review_positions.astype(int).tolist(),
-                        "review_frame_ids": frames_arr[review_positions].astype(int).tolist(),
-                        "temporal_corrections_count": int(
-                            temporal_res.n_corrections if temporal_res is not None else 0
-                        ),
-                        "highpass_filter_applied": bool(apply_highpass_50hz),
-                    },
-                    indent=2,
-                )
-                + "\n"
-            )
+            _write_sidecar_summary(export_skipped=False)
             print(f"Hybrid cleaning summary: {summary_path}", flush=True)
         total_elapsed = time.perf_counter() - started
         size_gb = output_file.stat().st_size / (1024.0 ** 3)

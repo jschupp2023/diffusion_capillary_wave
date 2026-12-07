@@ -148,6 +148,58 @@ def _extract_cleaning_stats(
     if sidecar.is_file():
         summary = json.loads(sidecar.read_text(encoding="utf-8"))
 
+    if not cleaned_h5.is_file() and not summary:
+        raise FileNotFoundError(
+            f"Neither cleaned HDF5 ({cleaned_h5}) nor sidecar summary ({sidecar}) exists."
+        )
+
+    if "spatial_raw_max_gradient_um" in summary and "sampling_hz" in summary:
+        spatial_modified_frames = int(summary["spatial_modified_frame_count"])
+        temporal_corrections = int(summary["temporal_corrections_count"])
+        changes_applied = (spatial_modified_frames > 0) or (temporal_corrections > 0)
+        stats: dict[str, Any] = {
+            "schema_version": "1.0",
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "source_file": str(raw_source.resolve()),
+            "n_frames": int(summary["n_frames"]),
+            "sampling_hz": float(summary["sampling_hz"]),
+            "method": args.method,
+            "q_um": float(args.q),
+            "tau_um": float(args.tau),
+            "temporal_align": bool(args.temporal_align),
+            "highpass_filter_applied": bool(args.apply_highpass_50hz),
+            "highpass_cutoff_hz": float(args.cutoff_hz),
+            "changes_applied": bool(changes_applied),
+            "export_skipped_unchanged": bool(summary.get("export_skipped_unchanged", False)),
+            "spatial": {
+                "modified_frame_count": spatial_modified_frames,
+                "max_modified_frame_fraction": float(
+                    summary.get("spatial_max_modified_frame_fraction", 0.0)
+                ),
+                "modified_fraction_quantiles": summary.get("spatial_modified_fraction_quantiles", {}),
+                "raw_max_gradient_um": float(summary["spatial_raw_max_gradient_um"]),
+                "restored_max_gradient_um": float(summary["spatial_restored_max_gradient_um"]),
+                "review_counts": summary.get("review_counts", {}),
+                "review_frame_positions": summary.get("review_frame_positions", []),
+                "review_frame_ids": summary.get("review_frame_ids", []),
+            },
+            "temporal": {
+                "corrections_count": temporal_corrections,
+                "large_corrections_count": int(summary.get("temporal_large_corrections_count", 0)),
+                "small_corrections_count": int(summary.get("temporal_small_corrections_count", 0)),
+                "flagged_count": int(summary.get("temporal_flagged_count", 0)),
+                "max_abs_accumulated_offset_cycles": int(
+                    summary.get("temporal_max_abs_accumulated_offset_cycles", 0)
+                ),
+                "max_residual_increment_um": float(
+                    summary.get("temporal_max_residual_increment_um", 0.0)
+                ),
+            },
+        }
+        if "hybrid_parameters" in summary:
+            stats["hybrid_parameters"] = summary["hybrid_parameters"]
+        return stats
+
     with h5py.File(cleaned_h5, "r") as h5:
         root_attrs = dict(h5.attrs)
         spatial_grp = h5["cleaning_diagnostics"]["spatial"]
@@ -165,7 +217,7 @@ def _extract_cleaning_stats(
         temporal_corrections = int(root_attrs.get("temporal_corrections_count", 0))
         changes_applied = (spatial_modified_frames > 0) or (temporal_corrections > 0)
 
-        stats: dict[str, Any] = {
+        stats = {
             "schema_version": "1.0",
             "created_utc": datetime.now(timezone.utc).isoformat(),
             "source_file": str(raw_source.resolve()),
@@ -178,6 +230,7 @@ def _extract_cleaning_stats(
             "highpass_filter_applied": bool(args.apply_highpass_50hz),
             "highpass_cutoff_hz": float(args.cutoff_hz),
             "changes_applied": bool(changes_applied),
+            "export_skipped_unchanged": False,
             "spatial": {
                 "modified_frame_count": spatial_modified_frames,
                 "max_modified_frame_fraction": float(np.max(mod_frac)) if mod_frac.size else 0.0,
@@ -350,6 +403,25 @@ def run_batch(args: argparse.Namespace, log: TextIO) -> int:
         job_started = time.perf_counter()
 
         try:
+            pod_exists = job.output_path.is_file()
+            existing_ok = False
+            existing_reason = "missing"
+            if pod_exists:
+                existing_ok, existing_reason = _existing_output_matches(
+                    job.output_path, job.input_path, args
+                )
+            can_keep_existing = (
+                pod_exists
+                and existing_ok
+                and (not args.force_pod)
+                and (args.max_frames is None)
+            )
+            if pod_exists and (not existing_ok) and (not args.force_pod) and (args.max_frames is None):
+                announce(
+                    log,
+                    f"  Existing POD incompatible ({existing_reason}); full export + POD recompute will run.",
+                )
+
             prefix = f"{job.condition}_{job.realization}_"
             with tempfile.TemporaryDirectory(prefix=prefix, dir=scratch_root) as temporary:
                 work_dir = Path(temporary)
@@ -370,6 +442,7 @@ def run_batch(args: argparse.Namespace, log: TextIO) -> int:
                     stage_input_to_scratch=args.stage_input_to_scratch,
                     max_frames=args.max_frames,
                     overwrite=True,
+                    skip_export_if_unchanged=can_keep_existing,
                 )
 
                 stats = _extract_cleaning_stats(temp_cleaned, job.input_path, args)
@@ -385,15 +458,7 @@ def run_batch(args: argparse.Namespace, log: TextIO) -> int:
                     f"| temp_corr={tp_mod} | grad={raw_grad:.2f}->{rest_grad:.2f} um | max_inc={max_inc:.2f} um",
                 )
 
-                pod_exists = job.output_path.is_file()
-                existing_ok = False
-                existing_reason = "missing"
-                if pod_exists:
-                    existing_ok, existing_reason = _existing_output_matches(
-                        job.output_path, job.input_path, args
-                    )
-
-                if (not changes) and pod_exists and existing_ok and (not args.force_pod) and (args.max_frames is None):
+                if (not changes) and can_keep_existing:
                     pod_action = "kept_existing_unchanged"
                     kept_unchanged += 1
                     announce(
@@ -401,8 +466,10 @@ def run_batch(args: argparse.Namespace, log: TextIO) -> int:
                         f"  KEEP existing POD {label} (0 spatial & 0 temporal changes): {job.output_path}",
                     )
                 else:
-                    if not changes and pod_exists and not existing_ok:
-                        announce(log, f"  Existing POD incompatible ({existing_reason}); recomputing from scratch.")
+                    if not temp_cleaned.is_file():
+                        raise FileNotFoundError(
+                            f"Expected cleaned HDF5 for POD recomputation, missing: {temp_cleaned}"
+                        )
                     staged_job = PodJob(
                         condition=job.condition,
                         realization=job.realization,
