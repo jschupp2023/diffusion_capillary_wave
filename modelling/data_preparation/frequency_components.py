@@ -174,7 +174,9 @@ class FrequencyComponentData(SharedPODTrainingData):
     def temporal_preprocessing(self):
         result = super().temporal_preprocessing()
         result.update(temporal_component=self.component,
-            component_manifest=str(self.manifest_path), bands_hz=self.manifest['bands_hz'],
+            component_manifest=str(self.manifest_path),
+            bands_hz=self.manifest.get('bands_hz'),
+            filter_method=self.manifest.get('filter_method', 'offline_frequency_component'),
             component_edge_samples=self.component_edge,
             component_start_time_offset_seconds=self.component_edge*self.native_dt,
             raw_start_index=result['raw_start_index']+self.component_edge*self.downsample_factor,

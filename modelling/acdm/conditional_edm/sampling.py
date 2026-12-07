@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
+from .model import _preconditioning
+
 if TYPE_CHECKING:
     from .model import ConditionalEDM
 
@@ -256,6 +258,106 @@ def sample_next(
         model.train(was_training)
 
 
+def _cudagraph_edm_rollout(
+    model: ConditionalEDM,
+    current: Tensor,
+    history: Tensor | None,
+    flat_params: Tensor | None,
+    *,
+    batch_size: int,
+    num_trajectories: int,
+    horizon: int,
+    num_steps: int | None,
+    generator: torch.Generator | None,
+) -> Tensor:
+    """Fast CUDAGraph-captured Heun rollout matching ``_sample_next`` RNG order."""
+    config = model.config
+    steps = config.num_sampling_steps if num_steps is None else num_steps
+    device, dtype = current.device, current.dtype
+    batch_dim, reduced_dim = current.shape
+    sigmas = edm_schedule(
+        sigma_min=config.sigma_min,
+        sigma_max=config.sigma_max,
+        rho=config.rho,
+        num_steps=steps,
+        device=device,
+        dtype=dtype,
+    )
+    pos_sigmas = sigmas[:-1]
+    steps_diff = sigmas[1:] - pos_sigmas
+    skips, outs, ins, c_noises = _preconditioning(pos_sigmas, config.sigma_data)
+    norm_params = None if flat_params is None else model.normalize_params(flat_params)
+
+    s_pos = current.clone()
+    s_hist = None if history is None else history.clone()
+    s_xn = torch.empty((batch_dim, reduced_dim), device=device, dtype=dtype)
+    s_cn = (
+        torch.empty((batch_dim, config.conditioning_dim), device=device, dtype=dtype)
+        if config.conditioning_mode == "joint_noised"
+        else None
+    )
+
+    def _one_frame(pos_in: Tensor, hist_in: Tensor | None, x_noise: Tensor, c_noise: Tensor | None):
+        c_state = model.normalize_state(pos_in)
+        h_inc = None if hist_in is None else model.normalize_history(pos_in, hist_in)
+        c0 = model.conditioning_vector(c_state, norm_params, h_inc)
+
+        def _denoise(x_in: Tensor, idx: int) -> Tensor:
+            c_step = c_noises[idx : idx + 1].expand(batch_dim)
+            if config.conditioning_mode == "joint_noised":
+                joint_s = torch.cat((c0 + pos_sigmas[idx] * c_noise, x_in), dim=-1)
+                tgt_out = model.backbone(ins[idx] * joint_s, c_step)[:, :reduced_dim]
+            else:
+                tgt_out = model.backbone(ins[idx] * x_in, c_step, c_state, norm_params, h_inc)
+            return skips[idx] * x_in + outs[idx] * tgt_out
+
+        x = sigmas[0] * x_noise
+        for i in range(steps):
+            d1 = (x - _denoise(x, i)) / pos_sigmas[i]
+            step = steps_diff[i]
+            euler = x + step * d1
+            if i == steps - 1:
+                x = euler
+            else:
+                d2 = (euler - _denoise(euler, i + 1)) / sigmas[i + 1]
+                x = x + step * 0.5 * (d1 + d2)
+
+        target = model.denormalize_target(x)
+        next_pos = pos_in + target if config.target_mode == "increment" else target
+        next_hist = None if hist_in is None else torch.cat((pos_in[:, None], hist_in[:, :-1]), dim=1)
+        return next_pos, next_hist
+
+    w_pos, w_hist = s_pos.clone(), None if s_hist is None else s_hist.clone()
+    w_xn = torch.zeros_like(s_xn)
+    w_cn = None if s_cn is None else torch.zeros_like(s_cn)
+    capture_stream = torch.cuda.Stream(device=device)
+    capture_stream.wait_stream(torch.cuda.current_stream(device=device))
+    with torch.cuda.stream(capture_stream):
+        for _ in range(3):
+            np_out, nh_out = _one_frame(w_pos, w_hist, w_xn, w_cn)
+    torch.cuda.current_stream(device=device).wait_stream(capture_stream)
+
+    s_xn.zero_()
+    if s_cn is not None:
+        s_cn.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        np_out, nh_out = _one_frame(s_pos, s_hist, s_xn, s_cn)
+
+    trajectories = torch.empty((batch_size, num_trajectories, horizon + 1, reduced_dim), device=device, dtype=dtype)
+    trajectories[:, :, 0] = current.reshape(batch_size, num_trajectories, reduced_dim)
+    for frame in range(horizon):
+        s_xn.normal_(generator=generator)
+        if s_cn is not None:
+            s_cn.normal_(generator=generator)
+        graph.replay()
+        s_pos.copy_(np_out)
+        if s_hist is not None:
+            s_hist.copy_(nh_out)
+        trajectories[:, :, frame + 1] = np_out.reshape(batch_size, num_trajectories, reduced_dim)
+    return trajectories
+
+
 @torch.no_grad()
 def rollout(
     model: ConditionalEDM,
@@ -268,6 +370,7 @@ def rollout(
     num_trajectories: int = 1,
     num_steps: int | None = None,
     seed: int | None = None,
+    use_cudagraph: bool | None = None,
 ) -> Tensor:
     """Autoregressive physical rollout shaped [batch, ensemble, horizon+1, mode]."""
 
@@ -299,10 +402,34 @@ def rollout(
             .reshape(batch_size * num_trajectories, model.config.param_dim)
         )
 
-    states = [current.reshape(batch_size, num_trajectories, reduced_dim)]
+    from .model import ConditionalEDM as _BaseEDM
+
+    can_cudagraph = (
+        type(model) is _BaseEDM
+        and initial_state.device.type == "cuda"
+        and model.config.diffusion_formulation == "edm"
+        and horizon > 0
+    )
+    if use_cudagraph and not can_cudagraph:
+        raise ValueError("CUDA-graph EDM rollout requires an exact ConditionalEDM EDM model on CUDA with horizon > 0")
+    should_cudagraph = can_cudagraph and (horizon >= 64 if use_cudagraph is None else use_cudagraph)
+
     was_training = model.training
     model.eval()
     try:
+        if should_cudagraph:
+            return _cudagraph_edm_rollout(
+                model,
+                current,
+                history,
+                flat_params,
+                batch_size=batch_size,
+                num_trajectories=num_trajectories,
+                horizon=horizon,
+                num_steps=num_steps,
+                generator=generator,
+            )
+        states = [current.reshape(batch_size, num_trajectories, reduced_dim)]
         for _physical_index in range(horizon):
             next_state = _sample_next(
                 model,
@@ -317,6 +444,6 @@ def rollout(
                 history = torch.cat((current[:, None], history[:, :-1]), dim=1)
             current = next_state
             states.append(current.reshape(batch_size, num_trajectories, reduced_dim))
+        return torch.stack(states, dim=2)
     finally:
         model.train(was_training)
-    return torch.stack(states, dim=2)

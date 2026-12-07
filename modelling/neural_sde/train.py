@@ -2760,6 +2760,7 @@ def train(data: SharedPODTrainingData, output: Path, config: SDEConfig, *,
                        data_signature=signature, model_state=model.state_dict(),
                        epoch=epoch + 1, training=metadata["training"])
         save_checkpoint(output / "latest.pt", payload)
+        save_checkpoint(output / f"epoch_{epoch + 1}.pt", payload)
         if validation_loss < best:
             best = validation_loss
             save_checkpoint(output / "best.pt", payload)

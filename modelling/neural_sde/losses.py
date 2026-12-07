@@ -454,9 +454,10 @@ class MultistepVelocityEnergyScore(MonteCarloMultistepNLL):
             raise ValueError("energy-score target must be velocity or joint")
         if target == "joint" and mode_counts is not None:
             raise ValueError("joint energy score does not support mode_counts")
-        if (not math.isfinite(position_weight) or position_weight <= 0
-                or not math.isfinite(velocity_weight) or velocity_weight <= 0):
-            raise ValueError("joint energy-score block weights must be positive and finite")
+        if (not math.isfinite(position_weight) or position_weight < 0
+                or not math.isfinite(velocity_weight) or velocity_weight < 0
+                or (position_weight == 0 and velocity_weight == 0)):
+            raise ValueError("joint energy-score block weights must be nonnegative and not both zero")
         super().__init__(
             horizons, particles, target="velocity", mode_counts=mode_counts,
             pod_coordinate_offset=pod_coordinate_offset,

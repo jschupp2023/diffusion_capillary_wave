@@ -106,7 +106,7 @@ class TCNDrift(nn.Module):
             taps = combined.unfold(-2, padding + 1, 1)[..., ::block.convolution.dilation[0]]
             y = F.linear(taps.flatten(-2), block.convolution.weight.flatten(1),
                          block.convolution.bias)
-            updated.append(combined[..., -(padding + 1):-1, :] if padding else
+            updated.append(combined[..., -padding:, :] if padding else
                            combined[..., :0, :])
             x = x + block.activation(y)
         output = F.linear(x[..., -1, :], self.network[-1].weight[..., 0],
@@ -197,7 +197,8 @@ class DampedResidualDrift(nn.Module):
         return torch.diag(F.softplus(self.raw_damping))
 
     def forward(self, normalized_input: Tensor, sequence_input: Tensor | None = None,
-                residual_output: Tensor | None = None) -> Tensor:
+                residual_output: Tensor | None = None,
+                forcing_param: Tensor | None = None) -> Tensor:
         if normalized_input.shape[-1] < 2 * self.dimension:
             raise ValueError("damped_residual drift requires position and velocity blocks")
         position = normalized_input[..., :self.dimension]
@@ -210,9 +211,14 @@ class DampedResidualDrift(nn.Module):
             linear = -F.softplus(self.raw_stiffness) * position
             if self.include_damping:
                 linear = linear - F.softplus(self.raw_damping) * velocity
-        return linear + (self.residual(
-            normalized_input if sequence_input is None else sequence_input)
-            if residual_output is None else residual_output)
+        if residual_output is not None:
+            return linear + residual_output
+        res_in = normalized_input if sequence_input is None else sequence_input
+        if hasattr(self.residual, "cond_dim") and getattr(self.residual, "cond_dim", 0) > 0:
+            res = self.residual(res_in, cond=forcing_param)
+        else:
+            res = self.residual(res_in)
+        return linear + res
 
     def zero_output(self) -> None:
         # Diffusion-only Stage 1 checkpoints must retain their legacy zero-drift
@@ -410,11 +416,23 @@ class NeuralSDE(nn.Module):
         super().__init__()
         self.config = config
         input_blocks = len(config.effective_history_offsets) + 1
-        temporal = (TCNDrift(config.reduced_dim, config.tcn_channels,
-                             config.tcn_kernel_size, config.tcn_dilations, config.activation,
-                             input_dimension=(config.reduced_dim
-                                 if config.residual_input == "core_innovation" else None))
-                    if config.residual_architecture == "tcn" else None)
+        if config.residual_architecture == "film_tcn":
+            from .film_tcn import FiLMTCNDrift
+            temporal = FiLMTCNDrift(
+                config.reduced_dim, config.tcn_channels,
+                config.tcn_kernel_size, config.tcn_dilations, config.activation,
+                input_dimension=(config.reduced_dim if config.residual_input == "core_innovation" else None),
+                cond_dim=getattr(config, "condition_dim", 1),
+                film_hidden_dim=getattr(config, "film_hidden_dim", 32),
+            )
+        elif config.residual_architecture == "tcn":
+            temporal = TCNDrift(
+                config.reduced_dim, config.tcn_channels,
+                config.tcn_kernel_size, config.tcn_dilations, config.activation,
+                input_dimension=(config.reduced_dim if config.residual_input == "core_innovation" else None),
+            )
+        else:
+            temporal = None
         if config.drift_type == "damped_residual":
             self.drift_model = DampedResidualDrift(
                 config.reduced_dim, config.hidden_layers, config.activation,
@@ -742,7 +760,7 @@ class NeuralSDE(nn.Module):
         """Normalized neural term alone, for drift-component regularizers."""
         network = (self.drift_model if self.config.drift_type == "mlp"
                    else self.drift_model.residual)
-        if self.config.residual_architecture == "tcn":
+        if self.config.residual_architecture in {"tcn", "film_tcn"}:
             features = self._tcn_input(state, history_states, velocity)
         else:
             features = (self._drift_input(state, history_states, velocity)
@@ -837,7 +855,8 @@ class NeuralSDE(nn.Module):
             oscillator_state: Tensor | None = None,
             tcn_cache: dict | None = None,
             fixed_memory_state: Tensor | None = None,
-            forcing_filter_state: Tensor | None = None) -> tuple[Tensor, Tensor]:
+            forcing_filter_state: Tensor | None = None,
+            forcing_param: Tensor | None = None) -> tuple[Tensor, Tensor]:
         """Parent conditional distribution, excluding innovation AR memory."""
         if self.has_forcing_filter:
             if tcn_cache is not None:
@@ -860,11 +879,13 @@ class NeuralSDE(nn.Module):
                 drift = drift + self.target_std * self.fixed_memory(fixed_memory_state)
         elif self.fixed_memory is not None:
             drift = self.drift(state, history_states, velocity,
-                               fixed_memory_state=fixed_memory_state)
+                               fixed_memory_state=fixed_memory_state,
+                               forcing_param=forcing_param)
         elif oscillator_state is None:
-            drift = self.drift(state, history_states, velocity)
+            drift = self.drift(state, history_states, velocity, forcing_param=forcing_param)
         else:
-            drift = self.drift(state, history_states, velocity, oscillator_state)
+            drift = self.drift(state, history_states, velocity, oscillator_state,
+                               forcing_param=forcing_param)
         step_size = self.config.lag_steps
         mean = velocity + step_size * drift
         if tcn_cache is not None and self.config.diffusion_type in {"diagonal", "full"}:
@@ -878,7 +899,7 @@ class NeuralSDE(nn.Module):
                 state, history_states, velocity)
         return mean, factor
 
-    def new_tcn_cache(self):
+    def new_tcn_cache(self, forcing_param: Tensor | None = None):
         """A call-local execution cache; never serialized in a checkpoint.
 
         Short contexts reset internal left padding on every sliding window,
@@ -887,9 +908,12 @@ class NeuralSDE(nn.Module):
         """
         if (not self.has_forcing_filter
                 and getattr(self, "tcn_rollout_cache", False)
-                and self.config.residual_architecture == "tcn"
+                and self.config.residual_architecture in {"tcn", "film_tcn"}
                 and self.config.tcn_context_frames == self.config.tcn_receptive_field):
-            return {"buffers": None}
+            cache = {"buffers": None}
+            if forcing_param is not None:
+                cache["forcing_param"] = forcing_param
+            return cache
         return None
 
     def cached_tcn_drift(self, state, history, velocity, cache):
@@ -943,7 +967,11 @@ class NeuralSDE(nn.Module):
                 network._compiled_cached_recurrent_forward = torch.compile(
                     network.cached_forward, fullgraph=True, dynamic=True)
             evaluate = network._compiled_cached_recurrent_forward
-        normalized, cache["buffers"] = evaluate(sequence, cache["buffers"])
+        if getattr(self.config, "residual_architecture", None) == "film_tcn":
+            forcing_param = cache.get("forcing_param") if cache is not None else None
+            normalized, cache["buffers"] = evaluate(sequence, cache["buffers"], cond=forcing_param)
+        else:
+            normalized, cache["buffers"] = evaluate(sequence, cache["buffers"])
         if self.config.drift_type in {"damped_residual", "imported_oscillator_residual"}:
             normalized = self.drift_model(self._drift_input(state, history, velocity),
                                           residual_output=normalized)
@@ -1063,13 +1091,15 @@ class NeuralSDE(nn.Module):
     def drift(self, state: Tensor, history_states: Tensor | None = None,
               velocity: Tensor | None = None,
               oscillator_state: Tensor | None = None,
-              fixed_memory_state: Tensor | None = None) -> Tensor:
+              fixed_memory_state: Tensor | None = None,
+              forcing_param: Tensor | None = None) -> Tensor:
         """Physical drift of the configured SDE variable, shape [..., reduced_dim]."""
         time_unit = 1. if self.config.state_variable == "velocity" else self.config.dt
-        if self.config.residual_architecture == "tcn":
+        if self.config.residual_architecture in {"tcn", "film_tcn"}:
             sequence = self._tcn_input(state, history_states, velocity)
             normalized_drift = (self.drift_model(
-                self._drift_input(state, history_states, velocity), sequence)
+                self._drift_input(state, history_states, velocity), sequence,
+                forcing_param=forcing_param)
                 if self.config.drift_type in {"damped_residual", "imported_oscillator_residual"} else self.drift_model(sequence))
         else:
             normalized_drift = self.drift_model(
@@ -1144,7 +1174,8 @@ class NeuralSDE(nn.Module):
                                    velocity: Tensor, *, zero_drift: bool = False,
                                    oscillator_state: Tensor | None = None,
                                    innovation_state: Tensor | None = None,
-                                   forcing_filter_state: Tensor | None = None
+                                   forcing_filter_state: Tensor | None = None,
+                                   forcing_param: Tensor | None = None
                                    ) -> tuple[Tensor, Tensor]:
         """Conditional velocity mean and Cholesky factor for one model step."""
         if self.config.state_variable != "velocity":
@@ -1152,7 +1183,8 @@ class NeuralSDE(nn.Module):
         mean, factor = self.velocity_base_step_distribution(
             state, history_states, velocity, zero_drift=zero_drift,
             oscillator_state=oscillator_state,
-            forcing_filter_state=forcing_filter_state)
+            forcing_filter_state=forcing_filter_state,
+            forcing_param=forcing_param)
         if self.config.velocity_innovation_offsets is not None and not zero_drift:
             if innovation_state is None:
                 innovation_state = self.velocity_innovation_state(state, history_states)
@@ -1194,7 +1226,7 @@ class NeuralSDE(nn.Module):
             if self.fixed_memory is not None:
                 parent_history = max(max(self.config.effective_history_offsets),
                                      self.config.tcn_context_frames
-                                     if self.config.residual_architecture == "tcn" else 1)
+                                     if self.config.residual_architecture in {"tcn", "film_tcn"} else 1)
             history = history_states[:, None, :parent_history].expand(
                 -1, num_trajectories, -1, -1).clone()
         else:

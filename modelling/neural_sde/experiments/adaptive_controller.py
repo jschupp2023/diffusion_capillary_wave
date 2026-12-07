@@ -1546,6 +1546,10 @@ def main(argv=None) -> None:
         from .fixed_memory_study import run_study
         run_study(args.study, dry_run=args.dry_run)
         return
+    if read_json(args.study).get("kind") == "hybrid_handoff":
+        from .hybrid_handoff_study import run_study
+        run_study(args.study, dry_run=args.dry_run)
+        return
     controller = Controller(args.study, dry_run=args.dry_run, manual=args.manual)
     try:
         controller.run()

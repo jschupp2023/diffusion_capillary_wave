@@ -234,3 +234,44 @@ def test_history_conditioned_sampling_requires_and_accepts_previous_state() -> N
         seed=5,
     )
     assert trajectory.shape == (1, 3, 3, 2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CUDA-graph rollout parity test")
+@pytest.mark.parametrize("conditioning_mode", ("joint_noised", "clean"))
+def test_cudagraph_rollout_matches_reference_on_cuda(conditioning_mode: str) -> None:
+    from modelling.acdm.conditional_edm.sampling import rollout
+
+    device = torch.device("cuda")
+    torch.manual_seed(11)
+    model = ConditionalEDM(
+        EDMConfig(
+            reduced_dim=3,
+            param_dim=1,
+            history_conditioning=True,
+            history_steps=2,
+            conditioning_mode=conditioning_mode,
+            hidden_dim=16,
+            num_blocks=2,
+            noise_embedding_dim=8,
+            sigma_min=0.01,
+            sigma_max=2.0,
+            num_sampling_steps=4,
+        )
+    ).to(device)
+    model.set_normalization(
+        NormalizationStats(
+            state_mean=torch.tensor([0.1, -0.2, 0.3]),
+            state_std=torch.tensor([1.5, 2.0, 0.8]),
+            target_mean=torch.tensor([0.02, -0.01, 0.0]),
+            target_std=torch.tensor([0.5, 0.4, 0.3]),
+        ),
+        param_mean=torch.tensor([0.1]),
+        param_std=torch.tensor([0.05]),
+    )
+    current = torch.randn(2, 3, device=device)
+    history = torch.randn(2, 2, 3, device=device)
+    params = torch.tensor([[0.08], [0.20]], device=device)
+
+    ref = rollout(model, current, params, history_states=history, horizon=5, num_trajectories=2, seed=99, use_cudagraph=False)
+    fast = rollout(model, current, params, history_states=history, horizon=5, num_trajectories=2, seed=99, use_cudagraph=True)
+    torch.testing.assert_close(fast, ref, atol=1.0e-5, rtol=1.0e-4)

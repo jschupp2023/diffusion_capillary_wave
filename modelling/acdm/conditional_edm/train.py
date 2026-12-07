@@ -411,8 +411,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python -m modelling.acdm.conditional_edm train",
         description="Train a conditional EDM on reduced trajectories",
     )
-    parser.add_argument("--experiment", help="Power folder, e.g. 0p20 (required for a new run).")
-    parser.add_argument("--rank", type=int, help="Shared POD rank; cleaned full-field data use rank coordinates, legacy data normally use rank+1.")
+    parser.add_argument("--experiment", help="Power folder, e.g. 0p20 (required unless --temporal-component-manifest supplies it).")
+    parser.add_argument("--rank", type=int, help="Shared POD rank; inferred from manifest parent_config when omitted with --temporal-component-manifest.")
+    parser.add_argument("--temporal-component-manifest", type=Path,
+                        help="Prepared offline temporal-component manifest (e.g., remainder_data/data/manifest.json).")
+    parser.add_argument("--temporal-component",
+                        help="Component in --temporal-component-manifest (default: remainder when manifest is supplied).")
     parser.add_argument("--no-spatial-mean", action="store_true",
                         help="Legacy data only: omit the separate mean coordinate. Embedded means cannot be removed independently.")
     parser.add_argument("--normalization-from-checkpoint", type=Path,
@@ -517,14 +521,38 @@ def main(argv: list[str] | None = None) -> None:
         output = args.resume.parent if args.resume is not None else Path("runs/conditional_edm")
 
     if args.resume is None:
-        if args.experiment is None or args.rank is None:
-            parser.error("A new run requires --experiment and --rank.")
-        data = SharedPODTrainingData(args.experiment, args.rank,
-                                    data_root=args.data_root or DEFAULT_DATA_ROOT,
-                                    shared_basis=args.shared_basis,
-                                    validation_reps=args.validation_reps, test_reps=args.test_reps,
-                                    include_spatial_mean=(False if args.no_spatial_mean else None),
-                                    spatial_mean_highpass_hz=args.spatial_mean_highpass_hz)
+        if args.temporal_component is not None and args.temporal_component_manifest is None:
+            parser.error("--temporal-component requires --temporal-component-manifest.")
+        if args.temporal_component_manifest is not None:
+            from modelling.data_preparation.frequency_components import FrequencyComponentData
+
+            manifest_path = args.temporal_component_manifest.resolve()
+            manifest = json.loads(manifest_path.read_text())
+            options = dict(manifest.get("parent_config", {}))
+            overrides = {
+                "experiment": args.experiment,
+                "rank": args.rank,
+                "data_root": args.data_root,
+                "shared_basis": args.shared_basis,
+                "validation_reps": args.validation_reps,
+                "test_reps": args.test_reps,
+                "spatial_mean_highpass_hz": args.spatial_mean_highpass_hz,
+            }
+            options.update({key: value for key, value in overrides.items() if value is not None})
+            if args.no_spatial_mean:
+                options["include_spatial_mean"] = False
+            options["temporal_component_manifest"] = manifest_path
+            options["temporal_component"] = args.temporal_component or "remainder"
+            data = FrequencyComponentData(**options)
+        else:
+            if args.experiment is None or args.rank is None:
+                parser.error("A new run requires --experiment and --rank.")
+            data = SharedPODTrainingData(args.experiment, args.rank,
+                                        data_root=args.data_root or DEFAULT_DATA_ROOT,
+                                        shared_basis=args.shared_basis,
+                                        validation_reps=args.validation_reps, test_reps=args.test_reps,
+                                        include_spatial_mean=(False if args.no_spatial_mean else None),
+                                        spatial_mean_highpass_hz=args.spatial_mean_highpass_hz)
         if args.no_spatial_mean:
             runtime.setdefault("rollout_every", 0)
         model_config = EDMConfig(

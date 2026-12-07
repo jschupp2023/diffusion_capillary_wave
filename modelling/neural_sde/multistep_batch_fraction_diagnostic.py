@@ -141,7 +141,12 @@ def diagnose_batch_fraction(
         particle_seeds: tuple[int, ...] = (100, 101, 102),
         particle_multiplier: int = 1, fractions: tuple[float, ...] | None = None,
         device: torch.device | str = "cpu", data_root: Path | None = None,
-        shared_basis: Path | None = None, objective: str | None = None) -> Path:
+        shared_basis: Path | None = None, objective: str | None = None,
+        horizons: tuple[int, ...] | None = None,
+        target: str | None = None,
+        mode_counts: tuple[int, ...] | None = None,
+        particles: int | None = None,
+        particle_counts: tuple[int, ...] | None = None) -> Path:
     """Measure nested particle and full-batch sampling variability."""
     if split not in {"train", "validation", "test"}:
         raise ValueError("Split must be train, validation, or test")
@@ -163,8 +168,9 @@ def diagnose_batch_fraction(
     training = checkpoint.get("training", {})
     objective_name = _resolve_objective_name(training, objective)
     horizons, target, mode_counts, base_counts = _resolve_settings(
-        checkpoint, data.rank, horizons=None, target=None, mode_counts=None,
-        particles=None, particle_counts=None)
+        checkpoint, data.rank, horizons=horizons, target=target,
+        mode_counts=mode_counts, particles=particles,
+        particle_counts=particle_counts)
     if windows_per_batch is None:
         windows_per_batch = int(training.get("batch_size") or data.batch_size)
     if windows_per_batch < 1:
@@ -280,6 +286,11 @@ def main(argv=None):
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--shared-basis", type=Path)
     parser.add_argument("--objective", choices=("gmm_nll", "energy_score"))
+    parser.add_argument("--horizons", type=int, nargs="+")
+    parser.add_argument("--target", choices=("velocity", "displacement"))
+    parser.add_argument("--mode-counts", type=int, nargs="+")
+    parser.add_argument("--particles", type=int)
+    parser.add_argument("--particle-counts", type=int, nargs="+")
     args = parser.parse_args(argv)
     output = diagnose_batch_fraction(
         args.checkpoint, args.output, split=args.split,
@@ -288,7 +299,13 @@ def main(argv=None):
         particle_multiplier=args.particle_multiplier,
         fractions=None if args.fractions is None else tuple(args.fractions),
         device=resolve_device(args.device), data_root=args.data_root,
-        shared_basis=args.shared_basis, objective=args.objective)
+        shared_basis=args.shared_basis, objective=args.objective,
+        horizons=None if args.horizons is None else tuple(args.horizons),
+        target=args.target,
+        mode_counts=None if args.mode_counts is None else tuple(args.mode_counts),
+        particles=args.particles,
+        particle_counts=(None if args.particle_counts is None
+                         else tuple(args.particle_counts)))
     print(output / "metrics.json")
 
 

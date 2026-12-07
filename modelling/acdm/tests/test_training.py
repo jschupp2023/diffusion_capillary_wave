@@ -1,5 +1,6 @@
 from dataclasses import replace
 import json
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -200,3 +201,71 @@ def test_cli_highpass_and_training_trim_are_checkpointed(
     assert checkpoint["training"]["normalization_fit"] == "retained_training_transitions"
     reopened = checkpoint_data(checkpoint)
     assert reopened.spatial_mean_highpass_hz == 20.0
+
+
+def test_cli_train_and_evaluate_temporal_component_manifest_without_bands_hz(
+        tmp_path, embedded_shared_data):
+    from modelling.acdm.conditional_edm.evaluate import main as evaluate_main
+    from modelling.acdm.conditional_edm.train import main as train_main
+    from modelling.data_preparation.frequency_components import FrequencyComponentData, sha256
+
+    comp_dir = tmp_path / "components"
+    comp_dir.mkdir(parents=True)
+    edge = 2
+    records = {}
+    for name in embedded_shared_data.train_repetitions + embedded_shared_data.validation_repetitions:
+        time_arr, values = embedded_shared_data.read_coordinates(name, 0, embedded_shared_data.frame_counts[name])
+        t_trim = time_arr[edge:-edge]
+        r_trim = values[edge:-edge]
+        t_path = comp_dir / f"{name}_time.npy"
+        r_path = comp_dir / f"{name}_remainder.npy"
+        np.save(t_path, t_trim, allow_pickle=False)
+        np.save(r_path, r_trim, allow_pickle=False)
+        records[name] = {
+            "frames": len(r_trim),
+            "files": {
+                "time": {"path": t_path.name, "sha256": sha256(t_path)},
+                "remainder": {"path": r_path.name, "sha256": sha256(r_path)},
+            },
+        }
+    manifest = {
+        "version": 1,
+        "parent_config": embedded_shared_data.source_config,
+        "parent_signature": embedded_shared_data.signature(),
+        "edge_samples": edge,
+        "fs": 1.0 / embedded_shared_data.native_dt,
+        "filter_method": "simplified_pure_sde_quadrature",
+        "records": records,
+    }
+    manifest_path = comp_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+    fc = FrequencyComponentData(
+        temporal_component_manifest=manifest_path,
+        temporal_component="remainder",
+        **manifest["parent_config"],
+    )
+    assert fc.temporal_preprocessing()["bands_hz"] is None
+    assert fc.temporal_preprocessing()["filter_method"] == "simplified_pure_sde_quadrature"
+
+    output = tmp_path / "edm_remainder"
+    train_main([
+        "--temporal-component-manifest", str(manifest_path),
+        "--output", str(output),
+        "--device", "cpu", "--epochs", "1", "--hidden-dim", "8", "--num-blocks", "1",
+        "--history-steps", "2", "--batch-size", "2", "--max-train-batches", "1",
+        "--max-validation-batches", "1", "--fixed-mse-batch-size", "0", "--rollout-every", "0",
+    ])
+    ckpt = load_checkpoint(output / "best.pt")
+    assert ckpt["data_config"]["temporal_component"] == "remainder"
+    assert Path(ckpt["data_config"]["temporal_component_manifest"]) == manifest_path.resolve()
+
+    evaluation = output / "eval"
+    evaluate_main([
+        "--checkpoint", str(output / "best.pt"),
+        "--output", str(evaluation),
+        "--device", "cpu", "--split", "validation",
+        "--num-conditions", "1", "--ensemble-size", "2", "--horizon", "2", "--sampling-steps", "3",
+    ])
+    assert (evaluation / "rollout.npz").exists()
+    assert checkpoint_data(ckpt).component == "remainder"

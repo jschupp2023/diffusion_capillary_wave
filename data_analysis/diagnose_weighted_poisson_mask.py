@@ -1,11 +1,13 @@
-"""Compare the production spatial cleaner with conservative masked-reference pilots.
+"""Visualize spatial restoration using a conservative masked reference.
 
 This is a diagnostic only.  It does not modify the production cleaner or any HDF5
-file.  The preferred ``hybrid`` pilot uses height-gradient inconsistency as strong
-evidence and grows only into phase-incoherent, residue-rich components.  It then
-chooses integer cycles relative to a minimum-gradient-energy harmonic reference.
-The older residue-only ``harmonic`` and ``weighted`` pilots remain available for
-comparison.
+file. The preferred ``hybrid`` method selects phase-disordered regions supported
+by height-gradient inconsistency, with boundary growth restricted to a residue
+and height-support envelope. It chooses integer cycles relative to a
+minimum-gradient-energy harmonic reference.
+Figures show raw height, wrapped phase, cleaned height, integer corrections and
+a raw/cleaned profile. The default method is ``hybrid``; the older residue-only
+``harmonic`` and ``weighted`` references remain optional diagnostic settings.
 """
 
 from __future__ import annotations
@@ -25,14 +27,13 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 import numpy as np
 from scipy.ndimage import binary_dilation, distance_transform_edt, label, uniform_filter
 from scipy.sparse import coo_matrix, vstack
 from scipy.sparse.linalg import lsqr, spsolve
 
-from data_analysis.pod.phase_unwrap_gradient_poisson import (
-    restore_frame_poisson,
-)
 from data_analysis.pod.pod_2d import _frame_key
 
 
@@ -531,9 +532,6 @@ def analyze_frame(
             seed_dilation_pixels,
             min_component_pixels,
         )
-    current_result = restore_frame_poisson(frame, q=q, tau=tau, method="integer")
-    current_cycles = current_result.cycles_inferred.astype(np.int32)
-    current = current_result.restored.astype(np.float64)
     raw_dx = np.abs(np.diff(frame, axis=1))
     raw_dy = np.abs(np.diff(frame, axis=0))
     cliff_edge_count = int(
@@ -575,8 +573,6 @@ def analyze_frame(
             weak_edge_weight,
             trusted_data_weight,
         )
-        pilot_title = "Screened weighted pilot"
-        pilot_label = "weighted pilot"
     elif uses_harmonic_reference and cliff_gate_passed:
         if pilot_method == "hybrid":
             initial_pilot_mask = pilot_mask.copy()
@@ -591,14 +587,10 @@ def analyze_frame(
                     max_boundary_growth_iterations,
                 )
             )
-            pilot_title = "Conservative hybrid pilot"
-            pilot_label = "hybrid pilot"
         else:
             pilot_reference, pilot_cycles, solver = harmonic_masked_reference(
                 frame, pilot_mask, q
             )
-            pilot_title = "Harmonic-reference pilot"
-            pilot_label = "harmonic pilot"
     elif uses_harmonic_reference:
         pilot_reference = frame.astype(np.float64, copy=True)
         pilot_cycles = np.zeros(frame.shape, dtype=np.int32)
@@ -606,20 +598,19 @@ def analyze_frame(
             "skipped": True,
             "reason": "raw cliff evidence did not pass all conservative gates",
         }
-        pilot_title = f"{pilot_method.capitalize()} pilot skipped by cliff gate"
-        pilot_label = f"{pilot_method} pilot (unchanged)"
     else:
         raise ValueError(f"unknown pilot method: {pilot_method}")
     pilot = frame - q * pilot_cycles
 
     distance = distance_transform_edt(~residue_pixels)
-    current_modified = current_cycles != 0
     pilot_modified = pilot_cycles != 0
     trusted = ~pilot_mask
-    outside_disagreement = trusted & (current_cycles != pilot_cycles)
+    # Choose the most changed row, independently of any other cleaner.
     diagnostic_rows = {1740: 80, 1840: 141}
     row = diagnostic_rows.get(
-        frame_number, int(np.argmax(np.count_nonzero(outside_disagreement, axis=1)))
+        frame_number,
+        int(np.argmax(np.sum(np.abs(pilot_cycles), axis=1)))
+        if np.any(pilot_modified) else frame.shape[0] // 2,
     )
 
     metrics: dict[str, object] = {
@@ -642,22 +633,13 @@ def analyze_frame(
         "component_gate_passed": bool(component_gate_passed),
         "cliff_gate_applied": cliff_gate_applied,
         "cliff_gate_passed": cliff_gate_passed,
-        "current_max_gradient_um": max_gradient(current),
-        "current_max_gradient_touching_mask_um": max_gradient_touching_mask(
-            current, pilot_mask
-        ),
         "pilot_method": pilot_method,
         "pilot_max_gradient_um": max_gradient(pilot),
         "pilot_max_gradient_touching_mask_um": max_gradient_touching_mask(
             pilot, pilot_mask
         ),
-        "current_modified_fraction": float(np.mean(current_modified)),
         "pilot_modified_fraction": float(np.mean(pilot_modified)),
-        "current_trusted_modified_fraction": float(np.mean(current_modified[trusted])),
         "pilot_trusted_modified_fraction": float(np.mean(pilot_modified[trusted])),
-        "current_modified_farther_than_15px_fraction": float(
-            np.mean(current_modified & (distance > 15))
-        ),
         "pilot_modified_farther_than_15px_fraction": float(
             np.mean(pilot_modified & (distance > 15))
         ),
@@ -727,134 +709,82 @@ def analyze_frame(
         ]
 
     extent = [float(x[0]), float(x[-1]), float(y[0]), float(y[-1])]
-    vmin = float(min(frame.min(), current.min(), pilot.min()))
-    vmax = float(max(frame.max(), current.max(), pilot.max()))
-    cycle_max = int(
-        max(1, np.max(np.abs(current_cycles)), np.max(np.abs(pilot_cycles)))
+    vmin = float(min(frame.min(), pilot.min()))
+    vmax = float(max(frame.max(), pilot.max()))
+    cycle_max = int(max(1, np.max(np.abs(pilot_cycles))))
+    # A skipped frame has candidate diagnostics but no mask used for cleaning.
+    shown_mask = pilot_mask if cliff_gate_passed else np.zeros_like(pilot_mask)
+
+    fig = plt.figure(figsize=(14, 7), constrained_layout=True)
+    grid = fig.add_gridspec(2, 4, height_ratios=(3.2, 1.5))
+    spatial_axes = [fig.add_subplot(grid[0, i]) for i in range(4)]
+    profile_ax = fig.add_subplot(grid[1, :])
+    height_kwargs = dict(
+        origin="lower", extent=extent, cmap="viridis", vmin=vmin, vmax=vmax
     )
+    im_raw = spatial_axes[0].imshow(frame, **height_kwargs)
+    spatial_axes[0].set_title("(a) Raw height")
+    fig.colorbar(im_raw, ax=spatial_axes[0], label=r"$h$ [$\mu$m]", shrink=0.55)
 
-    fig, axes = plt.subplots(2, 4, figsize=(19, 9.5), constrained_layout=True)
-    height_kwargs = dict(origin="lower", extent=extent, cmap="viridis", vmin=vmin, vmax=vmax)
-    im_raw = axes[0, 0].imshow(frame, **height_kwargs)
-    axes[0, 0].set_title("(a) Raw height")
-    fig.colorbar(im_raw, ax=axes[0, 0], label=r"$h$ [$\mu$m]")
-
-    im_phase = axes[0, 1].imshow(
+    im_phase = spatial_axes[1].imshow(
         phase, origin="lower", extent=extent, cmap="twilight", vmin=-np.pi, vmax=np.pi
     )
-    py, px = np.where(residues != 0)
-    axes[0, 1].scatter(x[px], y[py], s=2, c="black", alpha=0.45)
-    axes[0, 1].set_title(f"(b) Rewrapped phase and residues (n={len(px):,})")
-    fig.colorbar(im_phase, ax=axes[0, 1], label="phase [rad]")
+    spatial_axes[1].set_title("(b) Wrapped phase")
+    fig.colorbar(
+        im_phase, ax=spatial_axes[1], label="phase [rad]", shrink=0.55,
+        ticks=[-np.pi, 0, np.pi],
+    ).ax.set_yticklabels([r"$-\pi$", "0", r"$\pi$"])
 
-    axes[0, 2].imshow(
-        pilot_mask,
-        origin="lower",
-        extent=extent,
-        cmap="gray_r",
-        vmin=0,
-        vmax=1,
+    im_cleaned = spatial_axes[2].imshow(pilot, **height_kwargs)
+    spatial_axes[2].set_title("(c) Cleaned height")
+    fig.colorbar(im_cleaned, ax=spatial_axes[2], label=r"$h$ [$\mu$m]", shrink=0.55)
+
+    im_cycles = spatial_axes[3].imshow(
+        pilot_cycles, origin="lower", extent=extent, cmap="coolwarm",
+        vmin=-cycle_max, vmax=cycle_max,
     )
-    if cliff_gate_applied:
-        gate_text = (
-            f"cliff gate: {'PASS' if cliff_gate_passed else 'SKIP'}\n"
-            f"edges {100*cliff_edge_fraction:.3f}% >= "
-            f"{100*min_cliff_edge_fraction:.3f}%; connected support "
-            f"{largest_cliff_component_pixels} >= {min_cliff_component_pixels} px"
+    contour_mask(spatial_axes[3], x, y, shown_mask, colors="black", linewidths=0.8)
+    spatial_axes[3].set_title(r"(d) Integer correction $m$")
+    fig.colorbar(im_cycles, ax=spatial_axes[3], label="cycles", shrink=0.55)
+    if np.any(shown_mask):
+        spatial_axes[3].legend(
+            handles=[Line2D([], [], color="black", lw=0.8, label="Final mask")],
+            loc="upper right", fontsize=8,
         )
-    elif uses_harmonic_reference:
-        gate_text = "cliff gate: disabled"
-    else:
-        gate_text = "cliff gate: not applied to weighted pilot"
-    mask_name = "Hybrid uncertainty mask" if pilot_method == "hybrid" else "Low-confidence mask"
-    mask_details = ""
-    if hybrid_diagnostics is not None:
-        mask_details = (
-            f"; seeds {100*np.mean(hybrid_diagnostics['height_seeds']):.1f}%"
-        )
-        contour_mask(
-            axes[0, 2],
-            x,
-            y,
-            np.asarray(hybrid_diagnostics["height_seeds"], dtype=bool),
-            colors="cyan",
-            linewidths=0.5,
-        )
-    axes[0, 2].set_title(
-        f"(c) {mask_name} ({100*np.mean(pilot_mask):.1f}%{mask_details})\n"
-        + gate_text
-    )
 
-    axes[0, 3].plot(x, frame[row], color="0.5", lw=1.2, label="raw")
-    axes[0, 3].plot(x, current[row], color="tab:blue", lw=1.6, label="current")
-    axes[0, 3].plot(x, pilot[row], color="tab:orange", lw=1.6, ls="--", label=pilot_label)
-    shade_masked_segments(axes[0, 3], x, pilot_mask[row])
-    axes[0, 3].set_title(f"(d) Row {row} profile")
-    axes[0, 3].set_xlabel(r"$x$ [$\mu$m]")
-    axes[0, 3].set_ylabel(r"$h$ [$\mu$m]")
-    axes[0, 3].legend(fontsize=8)
-    axes[0, 3].grid(alpha=0.25)
+    for axis in spatial_axes:
+        axis.set_xlabel(r"$x$ [$\mu$m]")
+        axis.set_ylabel(r"$y$ [$\mu$m]")
+    for axis in (spatial_axes[0], spatial_axes[2]):
+        axis.axhline(y[row], color="white", ls="--", lw=0.9)
 
-    im_current = axes[1, 0].imshow(current, **height_kwargs)
-    contour_mask(
-        axes[1, 0], x, y, pilot_mask, colors="orange", linewidths=0.8
+    profile_ax.plot(x, frame[row], color="0.35", lw=1.4, label="Raw")
+    profile_ax.plot(x, pilot[row], color="tab:orange", lw=1.6, ls="--", label="Cleaned")
+    shade_masked_segments(profile_ax, x, shown_mask[row])
+    profile_ax.set_title(
+        rf"(e) Row {row} profile ($y={y[row]:.1f}\,\mu$m; white dashed line above)"
     )
-    axes[1, 0].set_title(
-        f"(e) Current restoration\nmodified={100*np.mean(current_modified):.1f}%, "
-        f"trusted modified={100*np.mean(current_modified[trusted]):.1f}%"
-    )
-    fig.colorbar(im_current, ax=axes[1, 0], label=r"$h$ [$\mu$m]")
+    profile_ax.set_xlabel(r"$x$ [$\mu$m]")
+    profile_ax.set_ylabel(r"$h$ [$\mu$m]")
+    handles, _ = profile_ax.get_legend_handles_labels()
+    if np.any(shown_mask[row]):
+        handles.append(Patch(facecolor="orange", alpha=0.14, label="Inside final mask"))
+    profile_ax.legend(handles=handles, fontsize=9, loc="best")
+    profile_ax.grid(alpha=0.25)
+    profile_ax.set_xlim(x[0], x[-1])
 
-    im_weighted = axes[1, 1].imshow(pilot, **height_kwargs)
-    contour_mask(
-        axes[1, 1], x, y, pilot_mask, colors="orange", linewidths=0.8
-    )
-    axes[1, 1].set_title(
-        f"(f) {pilot_title}\nmodified={100*np.mean(pilot_modified):.1f}%, "
-        f"trusted modified={100*np.mean(pilot_modified[trusted]):.1f}%"
-    )
-    fig.colorbar(im_weighted, ax=axes[1, 1], label=r"$h$ [$\mu$m]")
-
-    cycle_kwargs = dict(
-        origin="lower",
-        extent=extent,
-        cmap="coolwarm",
-        vmin=-cycle_max,
-        vmax=cycle_max,
-    )
-    im_mc = axes[1, 2].imshow(current_cycles, **cycle_kwargs)
-    contour_mask(
-        axes[1, 2], x, y, pilot_mask, colors="black", linewidths=0.7
-    )
-    axes[1, 2].set_title("(g) Current integer field $m$")
-    fig.colorbar(im_mc, ax=axes[1, 2], label="cycles")
-
-    im_mw = axes[1, 3].imshow(pilot_cycles, **cycle_kwargs)
-    contour_mask(
-        axes[1, 3], x, y, pilot_mask, colors="black", linewidths=0.7
-    )
-    axes[1, 3].set_title(f"(h) {pilot_title} integer field $m$")
-    fig.colorbar(im_mw, ax=axes[1, 3], label="cycles")
-
-    for axis in axes.flat:
-        if axis is not axes[0, 3]:
-            axis.set_xlabel(r"$x$ [$\mu$m]")
-            axis.set_ylabel(r"$y$ [$\mu$m]")
-
+    status = " (unchanged: cliff gate skipped)" if not cliff_gate_passed else ""
     fig.suptitle(
-        rf"Frame {frame_number}: current versus {pilot_method} masked-reference pilot" "\n"
-        rf"diagnostic only; $q={q:.6f}\,\mu\mathrm{{m}}$, "
-        rf"$\tau={tau:.1f}\,\mu\mathrm{{m}}$"
-        + (
-            rf", weak weight={weak_edge_weight:g}, $\lambda={trusted_data_weight:g}$"
-            if pilot_method == "weighted"
-            else ", minimum-gradient-energy continuation with cliff gate"
-        ),
-        fontsize=14,
-        fontweight="bold",
+        rf"Frame {frame_number}: {pilot_method} spatial restoration{status}" "\n"
+        rf"$h_{{\mathrm{{clean}}}}=h_{{\mathrm{{raw}}}}-q\,m$, "
+        rf"$q={q:.6f}\,\mu\mathrm{{m}}$; "
+        rf"mask {100*np.mean(shown_mask):.1f}%, "
+        rf"modified {100*np.mean(pilot_modified):.1f}%",
+        fontsize=13,
     )
     figure_path = output / f"frame_{frame_number:05d}_{pilot_method}_poisson_pilot.png"
     fig.savefig(figure_path, dpi=180)
+    fig.savefig(figure_path.with_suffix(".pdf"))
     plt.close(fig)
     metrics["figure"] = str(figure_path)
     review_flags: list[str] = []
@@ -862,12 +792,6 @@ def analyze_frame(
         review_flags.append("boundary_mask_growth")
     if not bool(metrics.get("boundary_growth_converged", True)):
         review_flags.append("unresolved_boundary_violation")
-    if cliff_gate_passed and max_gradient_touching_mask(
-        pilot, pilot_mask
-    ) > max_gradient_touching_mask(current, pilot_mask) + 0.25:
-        review_flags.append("pilot_mask_gradient_worse_than_current")
-    if np.mean(pilot_modified) > np.mean(current_modified) + 1e-12:
-        review_flags.append("pilot_modifies_more_than_current")
     if np.mean(pilot_mask) > 0.70:
         review_flags.append("pilot_mask_above_70pct")
     if not cliff_gate_passed and max_gradient(frame) > 2 * tau:
@@ -1100,13 +1024,9 @@ def main() -> None:
         "boundary_growth_added_pixels",
         "boundary_growth_converged",
         "unresolved_boundary_violation_pixels",
-        "current_modified_fraction",
         "pilot_modified_fraction",
-        "current_trusted_modified_fraction",
         "pilot_trusted_modified_fraction",
         "raw_max_gradient_um",
-        "current_max_gradient_um",
-        "current_max_gradient_touching_mask_um",
         "pilot_max_gradient_um",
         "pilot_max_gradient_touching_mask_um",
         "figure",

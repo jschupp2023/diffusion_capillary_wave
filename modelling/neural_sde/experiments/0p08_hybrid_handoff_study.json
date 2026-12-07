@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "kind": "hybrid_handoff",
+  "repository": "/home/jonas/ucsd_thesis/CapillaryWaveTurbulence",
+  "python": "/home/jonas/miniforge3/envs/diff-model-mit/bin/python",
+  "output_root": "/home/jonas/ucsd_thesis/CapillaryWaveTurbulence/runs/adaptive/neural_sde_0p08_hybrid_handoff_v1",
+  "source_model": "/home/jonas/ucsd_thesis/CapillaryWaveTurbulence/runs/experiments/forcing_specific_0p08_benchmark_target",
+  "edge_samples": 14401,
+  "operator_fft": 32768,
+  "epochs": 5,
+  "training_seed": 0,
+  "variance_finetune_iterations": 200,
+  "evaluation_start": 32,
+  "evaluation_length": 49152,
+  "paths_per_repetition": 4,
+  "rollout_seed": 20261117,
+  "oscillator_seed": 20262117,
+  "arm_timeout_seconds": 5400,
+  "arms": [
+    {"id": "broad", "schedule": "broad", "bank_fade_hz": null},
+    {"id": "half_width", "schedule": "half", "bank_fade_hz": null},
+    {"id": "gradual", "schedule": "gradual", "bank_fade_hz": [1200.0, 1700.0]}
+  ]
+}

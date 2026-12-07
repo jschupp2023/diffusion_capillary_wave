@@ -64,6 +64,8 @@ class SDEConfig:
     tcn_channels: int = 64
     tcn_kernel_size: int = 3
     tcn_dilations: tuple[int, ...] = (1, 2, 4, 8, 16)
+    condition_dim: int = 1
+    film_hidden_dim: int = 32
 
     # Frozen causal resonant filters; only their linear drift readout is fitted.
     fixed_memory_frequencies: tuple[float, ...] | None = None
@@ -93,7 +95,7 @@ class SDEConfig:
                     and self.velocity_oscillator_periods is None
                     and self.velocity_innovation_offsets is None
                     and self.fixed_memory_frequencies is None
-                    and self.residual_architecture != "tcn"):
+                    and self.residual_architecture not in {"tcn", "film_tcn"}):
                 raise ValueError("history_steps must equal the largest explicit history offset")
             object.__setattr__(self, "history_offsets", offsets)
             position_offsets = offsets
@@ -175,8 +177,8 @@ class SDEConfig:
             # Reconstruct e[t+1-k] using the parent transition ending there.
             object.__setattr__(self, "history_steps", max(
                 self.history_steps, offsets[-1] + position_offsets[-1]))
-        if self.residual_architecture not in {"mlp", "tcn"}:
-            raise ValueError("residual_architecture must be mlp or tcn")
+        if self.residual_architecture not in {"mlp", "tcn", "film_tcn"}:
+            raise ValueError("residual_architecture must be mlp, tcn, or film_tcn")
         if self.residual_input not in {"state", "core_innovation"}:
             raise ValueError("residual_input must be state or core_innovation")
         if self.residual_input == "core_innovation":
@@ -209,7 +211,7 @@ class SDEConfig:
                                  for v in values):
                 raise ValueError(f"{name} must contain positive integers")
         object.__setattr__(self, "tcn_dilations", dilations)
-        if self.residual_architecture == "tcn":
+        if self.residual_architecture in {"tcn", "film_tcn"}:
             if self.state_variable != "velocity" or self.lag_steps != 1:
                 raise ValueError("TCN drift requires native-lag state_variable velocity")
             if self.drift_type not in {"mlp", "damped_residual", "imported_oscillator_residual"}:

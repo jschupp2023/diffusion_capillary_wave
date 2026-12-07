@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "kind": "hybrid_handoff",
+  "repository": "/home/jonas/ucsd_thesis/CapillaryWaveTurbulence",
+  "python": "/home/jonas/miniforge3/envs/diff-model-mit/bin/python",
+  "output_root": "/home/jonas/ucsd_thesis/CapillaryWaveTurbulence/runs/adaptive/neural_sde_0p08_progressive_handoff_v2",
+  "source_model": "/home/jonas/ucsd_thesis/CapillaryWaveTurbulence/runs/experiments/forcing_specific_0p08_benchmark_target",
+  "edge_samples": 14401,
+  "operator_fft": 32768,
+  "epochs": 5,
+  "training_seed": 0,
+  "multistep_weight": 0.03,
+  "multistep_window_fraction": 0.005,
+  "variance_finetune_iterations": 200,
+  "evaluation_start": 32,
+  "evaluation_length": 49152,
+  "paths_per_repetition": 4,
+  "evaluate_output_filter": false,
+  "rollout_seed": 20261118,
+  "oscillator_seed": 20262118,
+  "arm_timeout_seconds": 7200,
+  "arms": [
+    {
+      "id": "half_short",
+      "schedule": "gradual",
+      "transition_hz": [500.0, 1500.0],
+      "end_scale": 0.5,
+      "bank_fade_hz": null,
+      "multistep_horizons": [2, 5, 10, 20],
+      "multistep_particle_counts": [4, 4, 4, 4]
+    },
+    {
+      "id": "half_long_sparse",
+      "schedule": "gradual",
+      "transition_hz": [500.0, 1500.0],
+      "end_scale": 0.5,
+      "bank_fade_hz": null,
+      "multistep_horizons": [20, 48, 72, 96],
+      "multistep_particle_counts": [4, 4, 4, 4]
+    },
+    {
+      "id": "half_long_dense",
+      "schedule": "gradual",
+      "transition_hz": [500.0, 1500.0],
+      "end_scale": 0.5,
+      "bank_fade_hz": null,
+      "multistep_horizons": [20, 48, 72, 96],
+      "multistep_particle_counts": [4, 4, 4, 4],
+      "multistep_window_fraction": 0.01
+    },
+    {
+      "id": "mild_long_dense",
+      "schedule": "gradual",
+      "transition_hz": [500.0, 1500.0],
+      "end_scale": 0.65,
+      "bank_fade_hz": null,
+      "multistep_horizons": [20, 48, 72, 96],
+      "multistep_particle_counts": [4, 4, 4, 4],
+      "multistep_window_fraction": 0.01
+    }
+  ]
+}
